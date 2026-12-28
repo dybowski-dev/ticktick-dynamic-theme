@@ -1,0 +1,12 @@
+{
+  "surface": "#111418",
+  "surface_container_low": "#191c20",
+  "surface_container": "#1d2024",
+  "surface_container_high": "#272a2f",
+  "surface_container_highest": "#32353a",
+  "surface_variant": "#43474e",
+  "on_surface": "#e1e2e8",
+  "primary": "#a2c9fe",
+  "on_primary": "#00325a",
+  "error": "#ffb4ab"
+}

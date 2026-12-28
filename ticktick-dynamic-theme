@@ -1,0 +1,127 @@
+#!/usr/bin/python3 -I
+"""Switch /opt/TickTick between stock and themed. Usage: ticktick-dynamic-theme apply|restore|status
+
+Themed layout: resources/app.asar is renamed to ticktick.asar and resources/app/
+holds the shim. Electron only tries app/ when app.asar is absent, so that single
+rename is the switch. Anything unexpected leaves or restores the stock layout.
+"""
+import json
+import os
+import shutil
+import struct
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ.get("TICKTICK_ROOT", "/opt/TickTick"))
+RES = ROOT / "resources"
+STOCK, MOVED, SHIM = RES / "app.asar", RES / "ticktick.asar", RES / "app"
+SRC = Path(__file__).resolve().parent / "shim"
+FILES = ("index.js", "palette.js", "theme.js")
+SENTINEL = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"
+FUSES = {4: "asar integrity validation", 5: "only load app from asar"}
+
+
+def manifest(asar):
+    """package.json of an archive, after checking that its entry point exists."""
+    with asar.open("rb") as f:
+        _, size, _, length = struct.unpack("<4I", f.read(16))
+        root = json.loads(f.read(length))
+
+        def find(name):
+            node = root
+            for part in Path(name).parts:
+                node = node["files"][part]
+            return node
+
+        entry = find("package.json")
+        f.seek(8 + size + int(entry["offset"]))
+        pkg = json.loads(f.read(entry["size"]))
+    if "offset" not in find(pkg.get("main", "index.js")):
+        raise ValueError("entry point is not a file")
+    return pkg
+
+
+def check_fuses():
+    data = (ROOT / "ticktick").read_bytes()
+    at = data.find(SENTINEL)
+    if at < 0:
+        raise ValueError("Electron fuses not found")
+    version, count = data[at + 32], data[at + 33]
+    wire = data[at + 34 : at + 34 + count]
+    if version != 1:
+        raise ValueError(f"unknown Electron fuse version {version}")
+    for index, name in FUSES.items():
+        if index < count and wire[index : index + 1] == b"1":
+            raise ValueError(f"TickTick now enforces: {name}")
+
+
+def drop_shim():
+    if SHIM.is_dir() and not SHIM.is_symlink():
+        shutil.rmtree(SHIM)
+
+
+def gone():
+    """If the TickTick package was removed, delete what we left in its folder."""
+    if (ROOT / "ticktick").exists():
+        return False
+    MOVED.unlink(missing_ok=True)
+    drop_shim()
+    for d in (RES, ROOT):
+        if d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
+    return True
+
+
+def restore():
+    if gone():
+        return
+    if STOCK.exists():
+        MOVED.unlink(missing_ok=True)
+    elif MOVED.exists():
+        MOVED.rename(STOCK)
+    drop_shim()
+
+
+def write_shim(pkg):
+    wanted = {name: (SRC / name).read_bytes() for name in FILES}
+    # Same name and version as TickTick, so it keeps using ~/.config/ticktick.
+    wanted["package.json"] = json.dumps({**pkg, "main": "index.js"}, indent=2).encode()
+    SHIM.mkdir(mode=0o755, exist_ok=True)
+    SHIM.chmod(0o755)
+    for name, data in wanted.items():
+        target = SHIM / name
+        if not target.exists() or target.read_bytes() != data:
+            target.write_bytes(data)
+        target.chmod(0o644)
+
+
+def apply():
+    if gone():
+        print("TickTick is not installed; nothing to theme")
+        return 0
+    try:
+        source = STOCK if STOCK.exists() else MOVED
+        pkg = manifest(source)
+        check_fuses()
+        write_shim(pkg)
+        if source == STOCK:
+            STOCK.replace(MOVED)
+    except Exception as e:  # noqa: BLE001 - any surprise must end in the stock layout
+        restore()
+        print(f"TickTick left stock, theme not applied: {e}", file=sys.stderr)
+        return 1
+    print(f"TickTick {pkg.get('version')} follows your desktop palette")
+    return 0
+
+
+def status():
+    themed = MOVED.exists() and not STOCK.exists() and (SHIM / "index.js").exists()
+    print("themed" if themed else "stock" if STOCK.exists() else "broken or not installed")
+    return 0
+
+
+if __name__ == "__main__":
+    action = sys.argv[1] if len(sys.argv) == 2 else ""
+    if action not in ("apply", "restore", "status"):
+        sys.exit(__doc__)
+    sys.exit({"apply": apply, "restore": restore, "status": status}[action]() or 0)
